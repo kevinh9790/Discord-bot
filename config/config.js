@@ -40,6 +40,8 @@ module.exports = {
   // Daily Stats Job
   DAILY_STATS: {
     ENABLED: process.env.DAILY_STATS_ENABLED !== 'false',
+    LEADERBOARD_ENABLED: process.env.DAILY_LEADERBOARD_ENABLED === 'true',
+    REACTION_WINNER_ENABLED: process.env.DAILY_REACTION_WINNER_ENABLED === 'true',
   },
 
   // Active Chat Manager

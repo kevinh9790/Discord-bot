@@ -16,7 +16,10 @@ async function runDailyStats(client) {
 
         // 1. 抓取要發送的頻道
         const statsLogChannel = await client.channels.fetch(config.CHANNELS.STATS_LOG).catch(() => null);
-        const leaderboardChannel = await client.channels.fetch(config.CHANNELS.LEADERBOARD).catch(() => null);
+        const { LEADERBOARD_ENABLED, REACTION_WINNER_ENABLED } = config.DAILY_STATS;
+        const leaderboardChannel = (LEADERBOARD_ENABLED || REACTION_WINNER_ENABLED)
+            ? await client.channels.fetch(config.CHANNELS.LEADERBOARD).catch(() => null)
+            : null;
 
         // 2. 確保數據存在
         if (!client.dailyStats) {
@@ -99,7 +102,7 @@ async function runDailyStats(client) {
         // ==========================================
         //#region 🏆 報表 2：主頻道 - 活躍度排行榜 (積分制)
         // ==========================================
-        if (leaderboardChannel) {
+        if (LEADERBOARD_ENABLED && leaderboardChannel) {
             // 文字積分排名 (取前 10)
             const msgRank = allStats
                 .filter(d => d.msgPoints > 0)
@@ -140,7 +143,7 @@ async function runDailyStats(client) {
         //#region ⭐ 報表 3：反應王 (純文字 + Tag)
         // ==========================================
         const bestMsg = client.dailyStats.mostReacted;
-        if (bestMsg.count > 0 && leaderboardChannel) {
+        if (REACTION_WINNER_ENABLED && leaderboardChannel && bestMsg.count > 0) {
             const authorTag = bestMsg.authorId ? `<@${bestMsg.authorId}>` : bestMsg.author;
             const msgLink = bestMsg.url;
 
