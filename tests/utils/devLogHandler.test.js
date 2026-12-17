@@ -23,9 +23,11 @@ describe('Dev Log Handler', () => {
     let mockMessage;
     let mockForumChannel;
     let mockThread;
+    let nextUserId = 0;
 
     beforeEach(() => {
         log.mockClear();
+        const userId = `user-${++nextUserId}`;
         // Use a simple array with filter for threads to mimic Collection behavior used in the handler
         const threadsArray = []; 
         // We will push the mock thread into this array
@@ -33,7 +35,7 @@ describe('Dev Log Handler', () => {
         mockThread = {
             id: 'thread-1',
             name: 'MyGame', // Single word to match regex expectation
-            ownerId: 'user-1',
+            ownerId: userId,
             send: jest.fn().mockResolvedValue(true)
         };
         threadsArray.push(mockThread);
@@ -56,7 +58,7 @@ describe('Dev Log Handler', () => {
             id: 'message-1',
             content: 'DevLog MyGame Update content',
             channel: { id: 'source-1' },
-            author: { id: 'user-1', username: 'DevUser' },
+            author: { id: userId, username: 'DevUser' },
             guild: {
                 channels: {
                     fetch: jest.fn().mockResolvedValue(mockForumChannel),
@@ -69,6 +71,237 @@ describe('Dev Log Handler', () => {
             react: jest.fn(),
             reply: jest.fn()
         };
+    });
+
+    function archivedPage(threads, hasMore = false) {
+        return { threads: new Map(threads.map(thread => [thread.id, thread])), hasMore };
+    }
+
+    function olderThread(id, overrides = {}) {
+        return {
+            id,
+            name: 'CompletelyDifferent',
+            ownerId: 'another-user',
+            archiveTimestamp: Date.parse('2026-02-25T00:00:00Z'),
+            send: jest.fn().mockResolvedValue(true),
+            ...overrides
+        };
+    }
+
+    function gifAttachments(sizes) {
+        return sizes.map((size, index) => ({
+            name: `demo-${index + 1}.gif`,
+            size,
+            attachment: `https://cdn.discordapp.com/attachments/example/demo-${index + 1}.gif`
+        }));
+    }
+
+    test('splits the six reported GIFs into ordered requests below the message size limit', async () => {
+        mockMessage.guild.premiumTier = 2;
+        const gifs = gifAttachments([11965057, 9972528, 17735600, 21493548, 7388643, 21512830]);
+        mockMessage.attachments = new Map(gifs.map(file => [file.name, file]));
+
+        await devLogHandler.handleDevLog(mockMessage);
+
+        const payloads = mockThread.send.mock.calls.map(([payload]) => payload);
+        expect(payloads).toHaveLength(5);
+        expect(payloads.flatMap(payload => payload.files)).toEqual(gifs);
+        for (const payload of payloads) {
+            expect(payload.files.reduce((sum, file) => sum + file.size, 0)).toBeLessThanOrEqual(24 * 1024 * 1024);
+            expect(payload.enforceNonce).toBe(true);
+        }
+        expect(new Set(payloads.map(payload => payload.nonce)).size).toBe(5);
+        expect(payloads[0].content).toBe('Update content');
+        expect(mockMessage.react).toHaveBeenCalledTimes(1);
+        expect(log).toHaveBeenCalledWith(mockMessage.client, expect.stringContaining('已送出批次：5/5'), 'info');
+    });
+
+    test('checks all files before sending when the server cannot accept the two 20.5 MiB GIFs', async () => {
+        mockMessage.guild.premiumTier = 0;
+        const gifs = gifAttachments([11965057, 9972528, 17735600, 21493548, 7388643, 21512830]);
+        mockMessage.attachments = new Map(gifs.map(file => [file.name, file]));
+        const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await devLogHandler.handleDevLog(mockMessage);
+
+            expect(mockThread.send).not.toHaveBeenCalled();
+            expect(mockForumChannel.threads.fetchActive).not.toHaveBeenCalled();
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('單檔上限 20 MiB'));
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('demo-4.gif（20.50 MiB）'));
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('demo-6.gif（20.52 MiB）'));
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('尚未送出任何進度或附件'));
+        } finally {
+            errorLog.mockRestore();
+        }
+    });
+
+    test('rejects one file exceeding the request budget even in a boosted server', async () => {
+        mockMessage.guild.premiumTier = 3;
+        mockMessage.attachments = new Map([['huge', gifAttachments([26 * 1024 * 1024])[0]]]);
+        const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await devLogHandler.handleDevLog(mockMessage);
+
+            expect(mockThread.send).not.toHaveBeenCalled();
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('單檔上限 24 MiB'));
+        } finally {
+            errorLog.mockRestore();
+        }
+    });
+
+    test('reports partial delivery if the second attachment batch times out and stops sending', async () => {
+        const gifs = gifAttachments([15, 15, 15].map(size => size * 1024 * 1024));
+        mockMessage.attachments = new Map(gifs.map(file => [file.name, file]));
+        mockThread.send.mockResolvedValueOnce(true)
+            .mockRejectedValueOnce(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
+        const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await devLogHandler.handleDevLog(mockMessage);
+
+            expect(mockThread.send).toHaveBeenCalledTimes(2);
+            expect(mockMessage.react).not.toHaveBeenCalled();
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('第 2/3 批'));
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('已確認送出 1/3 批'));
+            expect(log).toHaveBeenCalledWith(mockMessage.client, expect.stringContaining('已確認送出批次：1/3'), 'error');
+        } finally {
+            errorLog.mockRestore();
+        }
+    });
+
+    test('preserves GIF attachments and filename for attachment-only progress updates', async () => {
+        mockMessage.content = 'DevLog MyGame';
+        const [gif] = gifAttachments([1024]);
+        mockMessage.attachments = new Map([['gif', gif]]);
+
+        await devLogHandler.handleDevLog(mockMessage);
+
+        expect(mockThread.send).toHaveBeenCalledWith(expect.objectContaining({
+            content: expect.stringContaining('DevUser 更新了 MyGame'),
+            files: [gif]
+        }));
+        expect(mockMessage.react).toHaveBeenCalledWith('✅');
+    });
+
+    test('finds an old author post beyond two full pages, including pages owned by other users', async () => {
+        mockForumChannel.threads.fetchActive.mockResolvedValue({ threads: [] });
+        const newestTime = Date.parse('2026-12-01T00:00:00Z');
+        const secondTime = Date.parse('2026-06-01T00:00:00Z');
+        const firstPage = Array.from({ length: 100 }, (_, i) => olderThread(`new-${i}`, { archiveTimestamp: newestTime - i * 1000 }));
+        const secondPage = Array.from({ length: 100 }, (_, i) => olderThread(`middle-${i}`, { archiveTimestamp: secondTime - i * 1000 }));
+        const target = olderThread('old-target', { name: 'MyGame 成果發表', ownerId: mockMessage.author.id });
+        mockForumChannel.threads.fetchArchived
+            .mockResolvedValueOnce(archivedPage(firstPage, true))
+            .mockResolvedValueOnce(archivedPage(secondPage, true))
+            .mockResolvedValueOnce(archivedPage([target]));
+
+        await devLogHandler.handleDevLog(mockMessage);
+
+        expect(mockForumChannel.threads.fetchArchived).toHaveBeenNthCalledWith(1, { type: 'public', limit: 100 });
+        expect(mockForumChannel.threads.fetchArchived).toHaveBeenNthCalledWith(2, { type: 'public', limit: 100, before: new Date(newestTime - 99000) });
+        expect(mockForumChannel.threads.fetchArchived).toHaveBeenNthCalledWith(3, { type: 'public', limit: 100, before: new Date(secondTime - 99000) });
+        expect(target.send).toHaveBeenCalledWith(expect.objectContaining({ content: 'Update content' }));
+        expect(log).toHaveBeenCalledWith(mockMessage.client, expect.stringContaining('本次讀取篇數：201'), 'info');
+    });
+
+    test('keeps archived caches separate for two forums used by the same author', async () => {
+        mockForumChannel.threads.fetchActive.mockResolvedValue({ threads: [] });
+        const a = olderThread('forum-a-post', { name: 'MyGame', ownerId: mockMessage.author.id });
+        const b = olderThread('forum-b-post', { name: 'MyGame', ownerId: mockMessage.author.id });
+        mockForumChannel.threads.fetchArchived
+            .mockResolvedValueOnce(archivedPage([a]))
+            .mockResolvedValueOnce(archivedPage([b]));
+
+        await devLogHandler.handleDevLog(mockMessage);
+        mockMessage.channel.id = '1442811186528911512';
+        await devLogHandler.handleDevLog(mockMessage);
+
+        expect(a.send).toHaveBeenCalledTimes(1);
+        expect(b.send).toHaveBeenCalledTimes(1);
+        expect(mockForumChannel.threads.fetchArchived).toHaveBeenCalledTimes(2);
+    });
+
+    test('resumes a partially searched cache for another game without treating it as complete', async () => {
+        mockForumChannel.threads.fetchActive.mockResolvedValue({ threads: [] });
+        const a = olderThread('game-a', { name: 'MyGame', ownerId: mockMessage.author.id });
+        const b = olderThread('game-b', { name: 'Blender 40天自學班成果發表', ownerId: mockMessage.author.id, archiveTimestamp: a.archiveTimestamp - 1000 });
+        mockForumChannel.threads.fetchArchived
+            .mockResolvedValueOnce(archivedPage([a], true))
+            .mockResolvedValueOnce(archivedPage([b]));
+
+        await devLogHandler.handleDevLog(mockMessage);
+        expect(mockForumChannel.threads.fetchArchived).toHaveBeenCalledTimes(1);
+        mockMessage.content = 'DevLog Blender 測試';
+        await devLogHandler.handleDevLog(mockMessage);
+
+        expect(mockForumChannel.threads.fetchArchived).toHaveBeenLastCalledWith({ type: 'public', limit: 100, before: new Date(a.archiveTimestamp) });
+        expect(b.send).toHaveBeenCalledWith(expect.objectContaining({ content: '測試' }));
+        // The completed cache can serve the same game without another request.
+        await devLogHandler.handleDevLog(mockMessage);
+        expect(mockForumChannel.threads.fetchArchived).toHaveBeenCalledTimes(2);
+    });
+
+    test('does not forward to another author with an identical title', async () => {
+        mockForumChannel.threads.fetchActive.mockResolvedValue({ threads: [] });
+        const other = olderThread('other-post', { name: 'MyGame' });
+        mockForumChannel.threads.fetchArchived.mockResolvedValue(archivedPage([other]));
+
+        await devLogHandler.handleDevLog(mockMessage);
+
+        expect(other.send).not.toHaveBeenCalled();
+        expect(mockMessage.reply).toHaveBeenCalledWith(expect.objectContaining({ content: expect.stringContaining('找不到指定文章') }));
+    });
+
+    test('reports an interrupted archive search instead of incorrectly claiming the post does not exist', async () => {
+        mockForumChannel.threads.fetchActive.mockResolvedValue({ threads: [] });
+        const abort = Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+        mockForumChannel.threads.fetchArchived
+            .mockResolvedValueOnce(archivedPage([olderThread('newer')], true))
+            .mockRejectedValueOnce(abort);
+        const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await devLogHandler.handleDevLog(mockMessage);
+
+            expect(mockMessage.reply).toHaveBeenCalledTimes(1);
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('搜尋可能尚未完成'));
+            expect(log).toHaveBeenCalledWith(mockMessage.client, expect.stringContaining('本次第 2 頁'), 'error');
+            expect(mockThread.send).not.toHaveBeenCalled();
+            // Retry continues from the last successfully fetched page.
+            const target = olderThread('retry-target', { name: 'MyGame', ownerId: mockMessage.author.id });
+            mockForumChannel.threads.fetchArchived.mockResolvedValueOnce(archivedPage([target]));
+            await devLogHandler.handleDevLog(mockMessage);
+            expect(target.send).toHaveBeenCalled();
+        } finally {
+            errorLog.mockRestore();
+        }
+    });
+
+    test.each(['empty-page', 'repeated-cursor'])('stops invalid pagination without reporting a false miss：%s', async mode => {
+        mockForumChannel.threads.fetchActive.mockResolvedValue({ threads: [] });
+        const page = archivedPage([olderThread('stuck')], true);
+        if (mode === 'empty-page') mockForumChannel.threads.fetchArchived.mockResolvedValue(archivedPage([], true));
+        else mockForumChannel.threads.fetchArchived.mockResolvedValue(page);
+        const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await devLogHandler.handleDevLog(mockMessage);
+
+            expect(mockForumChannel.threads.fetchArchived).toHaveBeenCalledTimes(mode === 'empty-page' ? 1 : 2);
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('尚未完成搜尋'));
+        } finally {
+            errorLog.mockRestore();
+        }
+    });
+
+    test('does not retry a timed out send that may already have reached Discord', async () => {
+        mockThread.send.mockRejectedValue(Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }));
+        const errorLog = jest.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await devLogHandler.handleDevLog(mockMessage);
+
+            expect(mockThread.send).toHaveBeenCalledTimes(1);
+            expect(mockMessage.reply).toHaveBeenCalledWith(expect.stringContaining('先確認貼文是否已收到進度'));
+        } finally {
+            errorLog.mockRestore();
+        }
     });
 
     test('should send format and routing diagnostics to the Discord logger', async () => {

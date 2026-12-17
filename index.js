@@ -30,6 +30,8 @@ const client = new Client({
     GatewayIntentBits.GuildVoiceStates,
   ],
   partials: [Partials.Message, Partials.Channel, Partials.Reaction],
+  // 大型進度附件需要較長的上傳時間（套件預設僅 15 秒）。
+  rest: { timeout: 120_000 },
 });
 
 // 🔹 初始化快取與集合

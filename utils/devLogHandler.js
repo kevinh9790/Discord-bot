@@ -6,9 +6,43 @@ const TRIGGER_PREFIX = config.TRIGGER_PREFIX;
 const DEV_LOG_GROUPS = config.DEV_LOG_GROUPS;
 
 // 快取儲存空間 (放在這裡才能在不同訊息間共用)
-// 格式: Map<UserId, { threads: Array, timestamp: Number }>
+// 依論壇與作者分開快取，並記住封存列表的分頁位置。
 const threadCache = new Map();
 const CACHE_DURATION = 60 * 1000; // 快取有效時間：60秒
+const MIB = 1024 * 1024;
+// Discord 單次發訊請求上限 25 MiB，預留 1 MiB 給文字與 multipart 欄位。
+const ATTACHMENT_BATCH_BYTES = 24 * MIB;
+
+function planAttachmentBatches(files, guild) {
+    // Bot 不會繼承發訊者個人的 Nitro 上傳額度。
+    const serverLimit = (guild.premiumTier >= 3 ? 100 : guild.premiumTier >= 2 ? 50 : 20) * MIB;
+    const fileLimit = Math.min(serverLimit, ATTACHMENT_BATCH_BYTES);
+    const oversized = files.filter(file => Number.isFinite(file.size) && file.size > fileLimit);
+    if (oversized.length) {
+        const error = new Error(`附件超過轉發單檔上限 ${fileLimit / MIB} MiB：${oversized.map(file => `${file.name}（${(file.size / MIB).toFixed(2)} MiB）`).join('、')}。請先壓縮或改為影片／連結後再送出。`);
+        error.code = 'DEV_LOG_ATTACHMENT_LIMIT';
+        throw error;
+    }
+    const batches = [];
+    let current = [];
+    let bytes = 0;
+    for (const file of files) {
+        if (!Number.isFinite(file.size) || file.size < 0) {
+            const error = new Error('無法確認附件大小，請重新上傳附件後再試。');
+            error.code = 'DEV_LOG_ATTACHMENT_LIMIT';
+            throw error;
+        }
+        if (current.length && (bytes + file.size > ATTACHMENT_BATCH_BYTES || current.length >= 10)) {
+            batches.push(current);
+            current = [];
+            bytes = 0;
+        }
+        current.push(file);
+        bytes += file.size;
+    }
+    if (current.length || !batches.length) batches.push(current);
+    return batches;
+}
 
 /**
  * 計算兩個字串的相似度 (Dice Coefficient)
@@ -66,6 +100,9 @@ module.exports = {
         }
 
         const targetForumId = currentGroup.targetId;
+        let stage = '檢查指令格式';
+        let sentBatches = 0;
+        let totalBatches = 0;
         const audit = async (status, detail = '', type = 'info') => {
             if (!client) return;
             await log(client, `[開發進度] ${status}\n來源頻道：${message.channel.id}\n目標論壇：${targetForumId}\n訊息 ID：${message.id}${detail ? `\n${detail}` : ''}`, type);
@@ -110,7 +147,16 @@ module.exports = {
                 return true;
             }
 
+            // 全部附件先檢查，避免最後一個檔案過大時才發現前面已送出。
+            stage = '檢查附件大小';
+            const attachmentBatches = planAttachmentBatches(attachmentFiles, message.guild);
+            totalBatches = attachmentBatches.length;
+            if (attachmentFiles.length) {
+                await audit('附件檢查完成', `附件數量：${attachmentFiles.length}\n總大小：${(attachmentFiles.reduce((sum, file) => sum + file.size, 0) / MIB).toFixed(2)} MiB\n轉發批次：${totalBatches}`);
+            }
+
             // 格式正確後才查找論壇；快取未命中時向 Discord 查詢。
+            stage = '查找目標論壇';
             await audit('開始查找目標論壇');
             const forumChannel = message.guild.channels.cache.get(targetForumId)
                 || await message.guild.channels.fetch(targetForumId);
@@ -124,6 +170,7 @@ module.exports = {
 
             // 2. 搜尋該作者的對應貼文 (改用模糊比對)
             // A. 抓取「活躍中」的貼文
+            stage = '讀取活躍貼文';
             const activeData = await forumChannel.threads.fetchActive();
 
             // 將 Collection 轉為 Array 並過濾出作者的文章
@@ -144,47 +191,52 @@ module.exports = {
             // 如果在活躍貼文裡已經找到非常像的 (分數 >= 0.9)，就直接用，不用浪費資源去抓封存的
             if (maxScore < 0.9) {
 
-                // B. 活躍的找不到(或分數不夠高)，才去處理「已封存」
-                let userArchivedThreads = [];
-                const cacheKey = message.author.id;
-                const now = Date.now();
+                // B. 逐頁搜尋封存貼文；fetchAll 並不會替公開貼文自動分頁。
+                const cacheKey = `${targetForumId}:${message.author.id}`;
                 const cachedData = threadCache.get(cacheKey);
-
-                // 檢查快取是否有效
-                if (cachedData && (now - cachedData.timestamp < CACHE_DURATION)) {
-                    userArchivedThreads = cachedData.threads;
-                } else {
-                    // 快取失效或不存在，呼叫 Discord API
-                    try {
-                        const archivedData = await forumChannel.threads.fetchArchived({
-                            type: 'public',
-                            fetchAll: true,
-                            limit: 50
-                        });
-
-                        const allArchived = Array.from(archivedData.threads.values());
-                        userArchivedThreads = allArchived.filter(t => t.ownerId === message.author.id);
-
-                        // 更新快取
-                        threadCache.set(cacheKey, {
-                            threads: userArchivedThreads,
-                            timestamp: now
-                        });
-
-                    } catch (err) {
-                        console.error("❌ 無法抓取封存列表 (可能被 Rate Limit):", err);
-                        await audit('讀取封存貼文失敗', `錯誤：${err.message}`, 'error');
-                    }
-                }
-
-                // C. 重新比對所有文章 (活躍 + 封存)
-                userArchivedThreads.forEach(thread => {
+                const cached = cachedData && Date.now() - cachedData.timestamp < CACHE_DURATION;
+                const search = cached
+                    ? { ...cachedData, threads: [...cachedData.threads] }
+                    : { threads: [], before: undefined, complete: false };
+                const considerThread = thread => {
                     const score = getSimilarity(gameName, thread.name);
                     if (score > maxScore) {
                         maxScore = score;
                         targetThread = thread;
                     }
-                });
+                };
+                search.threads.forEach(considerThread);
+
+                let pages = 0;
+                let scanned = 0;
+                while (maxScore < 0.9 && !search.complete) {
+                    stage = `讀取封存貼文（本次第 ${pages + 1} 頁）`;
+                    const archivedData = await forumChannel.threads.fetchArchived({
+                        type: 'public',
+                        limit: 100,
+                        ...(search.before ? { before: new Date(search.before) } : {})
+                    });
+                    const page = Array.from(archivedData.threads.values());
+                    pages++;
+                    scanned += page.length;
+
+                    // 下一頁依整頁最舊的封存時間取得，不能依作者過濾後再取游標。
+                    const oldest = Math.min(...page.map(thread => thread.archiveTimestamp));
+                    if (archivedData.hasMore && (!page.length || !Number.isFinite(oldest)
+                        || (search.before !== undefined && oldest >= search.before))) {
+                        throw new Error('封存貼文分頁未能繼續，尚未完成搜尋，請稍後重試');
+                    }
+                    for (const thread of page) {
+                        if (thread.ownerId !== message.author.id) continue;
+                        search.threads.push(thread);
+                        considerThread(thread);
+                    }
+                    search.complete = !archivedData.hasMore;
+                    search.before = Number.isFinite(oldest) ? oldest : search.before;
+                    // 中途找到文章時保留游標；下次搜尋不同遊戲仍可往舊頁繼續。
+                    threadCache.set(cacheKey, { ...search, threads: [...search.threads], timestamp: Date.now() });
+                }
+                await audit('封存貼文搜尋完成', `本次讀取頁數：${pages}\n本次讀取篇數：${scanned}\n已讀完封存列表：${search.complete ? '是' : '否，已找到高度符合的貼文'}`);
             }
 
             // ❌ 錯誤情況 B：找不到對應文章
@@ -197,18 +249,42 @@ module.exports = {
             }
 
             // 3. 執行轉發
-            await targetThread.send({
-                content: logContent || `**${message.author.username} 更新了 ${gameName} 的進度：**`,
-                files: attachmentFiles
-            });
-            await audit('轉發成功', `貼文 ID：${targetThread.id}`);
+            for (const [index, files] of attachmentBatches.entries()) {
+                stage = `發送進度至貼文（第 ${index + 1}/${totalBatches} 批）`;
+                await audit('開始發送', `貼文 ID：${targetThread.id}\n批次：${index + 1}/${totalBatches}\n附件大小：${(files.reduce((sum, file) => sum + file.size, 0) / MIB).toFixed(2)} MiB`);
+                await targetThread.send({
+                    content: index === 0
+                        ? logContent || `**${message.author.username} 更新了 ${gameName} 的進度：**`
+                        : `**${gameName} 進度附件（${index + 1}/${totalBatches}）**`,
+                    files,
+                    // 同一來源、同一批次使用相同 nonce，降低 SDK 重試造成重複發送的風險。
+                    ...(message.id ? { nonce: `${message.id}-${index}`, enforceNonce: true } : {})
+                });
+                sentBatches++;
+                await audit('批次發送成功', `批次：${sentBatches}/${totalBatches}`);
+            }
+            await audit('轉發成功', `貼文 ID：${targetThread.id}\n已送出批次：${sentBatches}/${totalBatches}`);
+            stage = '加入成功反應';
             await message.react("✅");
 
         } catch (err) {
             console.error(`❌ [DevLog] 轉發失敗：來源 ${message.channel.id}，目標 ${targetForumId}`, err);
-            await audit('處理失敗', `錯誤：${err.message}`, 'error');
+            await audit('處理失敗', `階段：${stage}\n已確認送出批次：${sentBatches}/${totalBatches}\n錯誤：${err.message}`, 'error');
             try {
-                await message.reply(`❌ 轉發失敗：${err.message}。請聯絡管理員確認 Bot 的頻道存取與發送權限。`);
+                const isTimeout = err.name === 'AbortError' || /aborted|timed?\s*out/i.test(err.message);
+                let hint;
+                if (err.code === 'DEV_LOG_ATTACHMENT_LIMIT') {
+                    hint = '尚未送出任何進度或附件。';
+                } else if (stage === '加入成功反應') {
+                    hint = '進度已送出，但成功反應失敗，請勿重複提交。';
+                } else if (stage.startsWith('發送進度至貼文')) {
+                    hint = `${isTimeout ? '附件下載或上傳請求逾時／中止。' : '發送未全部完成。'}已確認送出 ${sentBatches}/${totalBatches} 批；請先確認貼文是否已收到進度，再決定是否重試，避免重複附件。`;
+                } else {
+                    hint = isTimeout
+                        ? '請求逾時或中止，搜尋可能尚未完成，請稍後重試。'
+                        : '請將這則錯誤提供給管理員，確認頻道設定、存取及發送權限。';
+                }
+                await message.reply(`❌ 處理失敗：${stage}\n${err.message}\n${hint}`);
             } catch (replyError) {
                 console.error(`❌ [DevLog] 無法回覆來源頻道：${message.channel.id}`, replyError);
                 await audit('無法回覆來源頻道', `錯誤：${replyError.message}`, 'error');
